@@ -1,0 +1,17 @@
+THUMOS14_REGISTERED
+
+THUMOS15_challenge_REGISTERED
+
+
+
+uv pip uninstall torch torchvision torchaudio
+uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
+uv pip install cmake --upgrade
+uv pip install nvidia-cublas-cu12==12.4.5.8
+export HF_HOME=/workspace/.cache
+lmdeploy serve api_server OpenGVLab/InternVL2_5-26B-AWQ --server-port 23333 --tp 1
+
+
+
+Also, there should be 2 buttons names 'start frame' and 'stop frame'. There is a label in csv named `class` which is unfilled and will be filled based on these start and stop frames buttons.
+The user should be able to 

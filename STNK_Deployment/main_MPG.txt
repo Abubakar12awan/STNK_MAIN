@@ -1,0 +1,738 @@
+import os
+import json
+import requests
+import numpy as np
+from datetime import datetime, timedelta
+from PIL import Image
+from jinja2 import Template
+import threading
+from typing import List, Dict
+from pydantic import BaseModel
+import torch
+from pathlib import Path
+from fastapi import HTTPException
+from ultralytics import YOLO
+from ultralytics.engine.results import Results
+from ultralytics.utils.plotting import save_one_box
+from io import BytesIO
+import base64
+import re
+from langsmith import traceable
+from collections import defaultdict, Counter
+import copy
+from langsmith import traceable
+from dotenv import load_dotenv
+import cv2
+from doctr.io import DocumentFile
+from doctr.models import page_orientation_predictor, mobilenet_v3_small_page_orientation
+from doctr.models._utils import estimate_orientation
+
+from utils import (
+    dynamic_preprocess,
+    build_transform,
+    convert_image_to_base64,
+    save_image_to_tmp_dir,
+    make_image_square,
+    base64topil,
+    preprocess_date,  # you may leave this in case you need it for receipt dates
+    process_customer_numbers,
+    adjust_date,      # new: updated adjust_date function that uses an extracted year
+    resize_large_image
+)
+import models
+import prompts
+
+OCR_PORT = 3203
+
+load_dotenv()
+
+
+# Initialize models and resources
+bol_region_detector = YOLO("bol_regions_best.pt").to("cpu")
+page_classifier = YOLO("doc_classify_best.pt").to("cpu")
+receipt_region_detector = YOLO("./receipts_regions_best.pt").to("cpu")
+stamp_detector = YOLO("./stamp_existence.pt").to("cpu")
+
+page_det_model = mobilenet_v3_small_page_orientation(
+    pretrained=False, pretrained_backbone=False
+)
+page_det_params = torch.load("./page_orientation.pt", map_location="cpu")
+page_det_model.load_state_dict(page_det_params)
+page_orient_predictor = page_orientation_predictor(
+    arch=page_det_model, pretrained=False
+)
+
+os.makedirs("./tmp", exist_ok=True)
+
+region2model = {
+    "carrier": models.CarrierInfo,
+    "stamp": models.Stamp,
+    "customer_order_info": models.CustomerOrderInfo,
+    "signatures": models.Signatures,
+    "bill_of_lading": models.BillOfLadings,
+    "date": models.DeliveryReceipt,
+}
+
+region2prompt = {
+    # "carrier": prompts.CARRIER_PROMPT,
+    "stamp": prompts.STAMP_LATEST_PROMPT,
+    "customer_order_info": prompts.CUSTOMER_ORDER_INFO_PROMPT,
+    "signatures": prompts.SIGNATURE_PROMPT,
+    "bill_of_lading": prompts.BILL_OF_LADING_PROMPT,
+    "receipt": prompts.DEVLIERY_RECEIPT_PROMPT,
+    "total_received": prompts.RECEIPT_TOTAL_RECEIVED_PROMPT,
+    "damage": prompts.RECEIPT_DAMAGE_PROMPT,
+    "refused": prompts.RECEIPT_REFUSED_PROMPT,
+    "customer_order_num": prompts.RECEIPT_CUSTOMER_ORDER_NUMBER_PROMPT,
+    "pod_date": prompts.RECEIPT_DATE_PROMPT,
+    "pod_sign": prompts.RECEIPT_SIGNATURE_PROMPT,
+}
+
+
+@traceable(run_type="tool", name="straighten-img", dangerously_allow_filesystem=True)
+def straighten_img(img: Image.Image):
+    docs = DocumentFile.from_images(save_image_to_tmp_dir(base64topil(img)))
+    _, classes, probs = zip(page_orient_predictor(docs))
+    page_orientations = [(cls, prob) for cls, prob in zip(classes[0], probs[0])]
+    angle, confidence = page_orientations[0]
+    img = base64topil(img)
+    return {
+        "img": convert_image_to_base64(
+            img.rotate(angle, expand=True, resample=Image.BICUBIC)
+        ),
+        "angle": angle,
+        "confidence": confidence,
+    }
+
+
+@traceable(
+    run_type="tool", name="detect-regions-receipt", dangerously_allow_filesystem=True
+)
+def receipt_detect_regions(image: Image) -> models.ReceiptRegions:
+    class_names = {
+        0: "customer_order_num",
+        1: "damage",
+        2: "pod_date",
+        3: "total_received",
+        4: "refused",
+        # 5: 'sched',
+        6: "pod_sign",
+    }
+    results: List[Results] = receipt_region_detector.predict(
+        base64topil(image), conf=0.7
+    )
+    boxes = {}
+    for result in results:
+        for class_id, box in zip(result.boxes.cls.tolist(), result.cpu().boxes.xyxy):
+            if class_id in list(class_names.keys()):
+                boxes[class_names[class_id]] = convert_image_to_base64(
+                    make_image_square(
+                        Image.fromarray(
+                            save_one_box(box, im=result.orig_img, save=False)
+                        )
+                    )
+                )
+    return models.ReceiptRegions(**boxes)
+
+
+@traceable(
+    run_type="tool", name="detect-regions-bol", dangerously_allow_filesystem=True
+)
+def bol_detect_regions(image: Image) -> models.Regions:
+    class_names = {
+        0: "stamp",
+        1: "bill_of_lading",
+        2: "customer_order_info",
+        3: "signatures",
+    }
+
+    results: List[Results] = bol_region_detector.predict(base64topil(image), conf=0.51)
+    boxes = {}
+    for result in results:
+        orig_img = result.orig_img  # original image as a NumPy array
+        h, w, _ = orig_img.shape
+
+        for class_id, box in zip(result.boxes.cls.tolist(), result.cpu().boxes.xyxy):
+            x1, y1, x2, y2 = box
+            x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+            
+            # Extend the bounding box for bill_of_lading to start from top-left.
+            if class_names[class_id] == "bill_of_lading":
+                x1, y1 = 0, 0
+                x2 = min(x2, w)
+                y2 = min(y2, h)
+            
+            # Convert the bounding box into a tensor as required by save_one_box.
+            box_tensor = torch.tensor([x1, y1, x2, y2])
+            cropped_img = save_one_box(box_tensor, im=orig_img, save=False)
+            
+            boxes[class_names[class_id]] = convert_image_to_base64(
+                Image.fromarray(cropped_img)
+            )
+    return models.Regions(**boxes)
+
+
+def pdf_to_images(pdf_path_or_bytes):
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(pdf_path_or_bytes)
+    images = []
+    for i in range(len(pdf)):
+        page = pdf[i]
+        # Render at a lower scale if the resulting image would be too large
+        rendered_image = page.render(scale=4).to_pil()
+        # Resize if necessary
+        resized_image = resize_large_image(rendered_image)
+        images.append(resized_image)
+    return images
+
+
+@traceable(run_type="llm", name="OCR", dangerously_allow_filesystem=True)
+def ocr(image, question, port=None):
+    global OCR_PORT
+    if not port:
+        url = f"http://localhost:{OCR_PORT}/pixtral-inference"
+        # url = "https://1ocsxrmolv74g7-3203.proxy.runpod.net/pixtral-inference"
+    else:
+        url = f"http://localhost:{port}/pixtral-inference"
+
+    data = {"image_url_or_path_or_base64": image.split(",")[1], "prompt": question}
+    response = requests.post(url, json=data).content.decode().replace("'null'", "null")
+    response = json.loads(json.loads(response)["response"])
+    return response
+
+
+@traceable(run_type="llm", name="OCR", dangerously_allow_filesystem=True)
+def ocr_request(ocr_batch: models.OCRBatch, port=None):
+    global OCR_PORT
+    if not port:
+        url = f"http://localhost:{OCR_PORT}/pixtral-inference"
+        # url = "https://1ocsxrmolv74g7-3203.proxy.runpod.net/pixtral-inference"
+    else:
+        url = f"http://localhost:{port}/pixtral-inference"
+    
+    data = {"image_url_or_path_or_base64": ocr_batch.image.split(",")[1], "prompt": ocr_batch.prompt}
+    response = requests.post(url, json=data).content.decode()
+    response = json.loads(response)['response']
+    print(">>>>>>>>>>>>>>>>>>", response)
+    pattern = r"```json(.*?)```"
+    match = re.search(pattern, response, re.DOTALL)
+    print(">>>>>>>>>>>>>>>>>>", match)
+    if match:
+        response = match.group(1)
+    json_content = response.strip("```json").strip("```").replace("'null'", "null")
+    print(json_content)
+    response = json.loads(json_content)
+    
+    return models.OCRBatchResponse(
+        page_type=ocr_batch.page_type,
+        region_name=ocr_batch.region_name,
+        ocr_response=response,
+        stamp_exist=ocr_batch.stamp_exist
+    )
+
+
+@traceable(run_type="llm", name="OCR-Batch", dangerously_allow_filesystem=True)
+def batch_ocr(ocr_batches: List[models.OCRBatch], port=None):
+    threads = []
+    results = []
+    
+    def worker(ocr_batch):
+        result = ocr_request(ocr_batch, port)
+        results.append(result)
+    
+    for ocr_batch in ocr_batches:
+        thread = threading.Thread(target=worker, args=(ocr_batch,))
+        threads.append(thread)
+        thread.start()
+    
+    for thread in threads:
+        thread.join()
+    
+    return results
+
+
+def classify_documents(images):
+    class_names = {0: "BOL", 1: "others", 2: "receipt"}
+    processed_images = []
+    
+    for image in images:
+        try:
+            pil_image = base64topil(image)
+            if pil_image is not None:
+                # Resize image if it exceeds the pixel limit
+                pil_image = resize_large_image(pil_image)
+                processed_images.append(pil_image)
+        except Exception as e:
+            print(f"Error processing image: {e}")
+            continue
+    
+    if not processed_images:
+        raise HTTPException(
+            status_code=400,
+            detail="No valid images to process after resizing"
+        )
+    
+    results: List[Results] = page_classifier.predict(processed_images, conf=0.38)
+    boxes = defaultdict(list)
+    for result in results:
+        if result.boxes:
+            for class_id, box in zip(
+                result.boxes.cls.tolist(), result.cpu().boxes.xyxy
+            ):
+                if class_id in list(class_names.keys()):
+                    boxes[class_names[class_id]].append(
+                        convert_image_to_base64(
+                            Image.fromarray(
+                                save_one_box(box, im=result.orig_img, save=False)
+                            )
+                        )
+                    )
+    return boxes
+
+def preprocess_image(img):
+    image = np.array(img)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    threshold = cv2.adaptiveThreshold(
+        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2
+    )
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    sharpened = cv2.morphologyEx(threshold, cv2.MORPH_GRADIENT, kernel)
+    return Image.fromarray(sharpened)
+
+
+def merge_bol_data(data):
+    merged_data = []
+    def resolve_conflict(values):
+        values_counter = Counter(values)
+        if values_counter["null"] > values_counter["empty"]:
+            return "null"
+        elif values_counter["null"] < values_counter["empty"]:
+            return "empty"
+        else:
+            return "empty"
+
+    grouped = {}
+    for bol in data:
+        bill_no = bol["bill_of_lading"]["bill_no"]
+        if bill_no not in grouped:
+            grouped[bill_no] = []
+        grouped[bill_no].append(bol)
+
+    for bill_no, bol_list in grouped.items():
+        merged = copy.deepcopy(bol_list[0])
+        for key in merged["stamp"].keys():
+            values = [bol["stamp"][key] for bol in bol_list]
+            if all(value == values[0] for value in values):
+                merged["stamp"][key] = values[0]
+            else:
+                non_null_or_empty = [v for v in values if v not in ["null", "empty"]]
+                if non_null_or_empty:
+                    merged["stamp"][key] = non_null_or_empty[0]
+                else:
+                    merged["stamp"][key] = resolve_conflict(values)
+        merged_data.append(merged)
+
+    return merged_data
+
+
+def bol_stamp_exist(image):
+    class_names = {0: "no", 1: "yes"}
+    results = stamp_detector.predict(base64topil(image), conf=0.6)
+    for result in results:
+        classes = result.boxes.cls.tolist()
+        if classes:
+            return class_names[result.boxes.cls.tolist()[0]]
+
+
+def batch_list(data, batch_size):
+    return [data[i:i + batch_size] for i in range(0, len(data), batch_size)]
+
+
+def group_by_page_type(data: List[models.OCRBatchResponse]) -> Dict[str, models.OCRBatchResponse]:
+    grouped_data = defaultdict(list)
+    for item in data:
+        grouped_data[item.page_type].append(item)
+    return dict(grouped_data)
+
+def get_yesterday_date():
+    yesterday = datetime.now() - timedelta(days=1)
+    return f"{yesterday.month:02d}/{yesterday.day:02d}/{yesterday.year % 100:02d}"
+
+@traceable(run_type="chain", name="run-ocr", dangerously_allow_filesystem=True)
+def run_ocr(file_url_or_path: str, batch_size=8, port=None) -> List[models.OCRResponse]:
+    try:
+        if os.path.isfile(str(file_url_or_path)):
+            ext = os.path.splitext(file_url_or_path)[1].lower()
+            if ext == ".pdf":
+                pages = pdf_to_images(file_url_or_path)
+            elif ext in [".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"]:
+                with Image.open(file_url_or_path) as img:
+                    with BytesIO() as output:
+                        img.convert("RGB").save(output, format="JPEG")
+                        output.seek(0)
+                        img_jpg = Image.open(output).copy()
+                pages = [img_jpg]
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported file type: {ext}"
+                )
+        else:
+            response = requests.get(file_url_or_path)
+            if response.status_code != 200:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Failed to fetch the file from URL: {file_url_or_path}",
+                )
+            content_type = response.headers.get("Content-Type", "").lower()
+            if "pdf" in content_type:
+                pages = pdf_to_images(response.content)
+            elif any(img_fmt in content_type for img_fmt in ["jpeg", "png", "bmp", "tiff", "webp"]):
+                img = Image.open(BytesIO(response.content))
+                with BytesIO() as output:
+                    img.convert("RGB").save(output, format="JPEG")
+                    output.seek(0)
+                    img_jpg = Image.open(output).copy()
+                pages = [img_jpg]
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unsupported content type in URL."
+                )
+
+        classified_pages = classify_documents(
+            [convert_image_to_base64(page) for page in pages]
+        )
+
+        ocr_output_pdf = defaultdict(list)
+        all_requests = []
+        for cls, cls_pages in classified_pages.items():
+            if cls == "BOL":
+                for page_idx, page in enumerate(cls_pages):
+                    page = straighten_img(page)["img"]
+                    stamp_exist = bol_stamp_exist(page)
+                    bill_of_ladings_regions = bol_detect_regions(page).model_dump()
+                    ocr_output_image = {}
+                    if bill_of_ladings_regions:
+                        for region_name, image_base64 in bill_of_ladings_regions.items():
+                            region: BaseModel = region2model[region_name]
+                            if not image_base64:
+                                image_base64 = page
+                            print("Region Name: ", region_name)
+                            prompt = region2prompt[region_name]
+                            OCR_PORT = 3203
+                            all_requests.append(
+                                models.OCRBatch(
+                                    **{
+                                        "page_type": f"BOL_{page_idx}",
+                                        "region_name": region_name,
+                                        "prompt": prompt,
+                                        "image": image_base64,
+                                        "stamp_exist": stamp_exist,
+                                    }
+                                )
+                            )
+            if cls == "receipt":
+                receipt_page = straighten_img(cls_pages[0])["img"]
+                receipt_regions = receipt_detect_regions(receipt_page).model_dump()
+                ocr_output_image = {}
+                if receipt_regions:
+                    for region_name, image_base64 in receipt_regions.items():
+                        if not image_base64:
+                            print("no image>>>>>>>>>>>>>>>>>>>>>")
+                            image_base64 = receipt_page
+                        print(">>>>>>>>>>>>>>>>>", region_name)
+                        prompt = region2prompt[region_name]
+                        all_requests.append(
+                            models.OCRBatch(
+                                **{
+                                    "page_type": "receipt",
+                                    "region_name": region_name,
+                                    "prompt": prompt,
+                                    "image": image_base64,
+                                }
+                            )
+                        )
+
+        batches = batch_list(all_requests, batch_size)
+        batch_responses = []
+        for batch in batches:
+            batch_responses.extend(batch_ocr(batch))
+        
+        grouped_batch_responses: Dict[str, List[models.OCRBatchResponse]] = group_by_page_type(batch_responses)
+        print(">>>>>>>>>>>>", grouped_batch_responses)
+        for page_type, responses in grouped_batch_responses.items():
+            ocr_output_image = {}
+            if "BOL" in page_type:
+                for response in responses:
+                    region: BaseModel = region2model[response.region_name]
+                    response_parsed = region(**response.ocr_response)
+                    if response.region_name == "stamp":
+                        response_parsed.stamp_exist = response.stamp_exist
+                        response_parsed.seal_intact = response.ocr_response.get("seal_intact", "null")
+                    if response.region_name == "stamp" and response_parsed.total_received not in ["empty", "null", "", "N/A"]:
+                        if isinstance(response_parsed.total_received, str):
+                            total_rec = re.findall(r"-?\d+", response_parsed.total_received)
+                            if isinstance(total_rec, list) and len(total_rec) > 1:
+                                response_parsed.total_received = int(total_rec[0])
+                    ocr_output_image.update({response.region_name: response_parsed})
+                try:
+                    ocr_output_pdf["BOL"].append(
+                        models.OCRResponse(**ocr_output_image).model_dump()
+                    )
+                except Exception as e:
+                    print(f"Validation failed for OCRResponse: {e}")
+                    raise HTTPException(status_code=500, detail=f"Invalid response structure: {e}")
+            elif page_type == "receipt":
+                for response in responses:
+                    if (
+                        response.region_name == "total_received"
+                        and response.ocr_response["total_received"] not in ["empty", "null", "N/A", ""]
+                    ):
+                        response.ocr_response["total_received"] = sum(response.ocr_response["total_received"])
+                    elif response.region_name == "damage" and response.ocr_response["damage"] not in ["empty", "null", "N/A", ""]:
+                        response.ocr_response["damage"] = sum(response.ocr_response["damage"])
+                    elif response.region_name == "refused" and response.ocr_response["refused"] not in ["empty", "null", "N/A", ""]:
+                        response.ocr_response["refused"] = sum(response.ocr_response["refused"])
+                    ocr_output_image.update(response.ocr_response)
+                try:
+                    ocr_output_pdf["receipt"].append(
+                        models.DeliveryReceipt(**ocr_output_image).model_dump()
+                    )
+                except Exception as e:
+                    print(f"Validation failed for OCRResponse: {e}")
+                    raise HTTPException(status_code=500, detail=f"Invalid response structure: {e}")
+        
+        # Merge bol pages data
+        ocr_output_pdf["BOL"] = merge_bol_data(ocr_output_pdf["BOL"])
+
+        print(">>>>>>>>>>>>", ocr_output_pdf)
+        POD_FIELDS = {
+            "B/L Number": "null",
+            "Stamp Exists": "null",
+            "Seal Intact": "null",
+            "POD Date": "null",
+            "Signature Exists": "null",
+            "Issued Qty": "null",
+            "Received Qty": "null",
+            "Damage Qty": "null",
+            "Short Qty": "null",
+            "Over Qty": "null",
+            "Refused Qty": "null",
+            "Customer Order Num": "null",
+        }
+
+        # Process the aggregated OCR results to produce final POD_FIELDS output.
+        # If both receipt and BOL data exist, extract the date from bill_of_lading,
+        # parse it as MM-DD-YYYY, and adjust using adjust_date from utils.
+        if len(ocr_output_pdf["receipt"]) == 1:
+            delivery_receipt_data = ocr_output_pdf["receipt"][0]
+            bol_data = ocr_output_pdf["BOL"][0]
+            
+            # If there's a delivery receipt, use its complete date
+            POD_FIELDS["POD Date"] = preprocess_date(delivery_receipt_data["pod_date"])
+            
+            POD_FIELDS["Signature Exists"] = delivery_receipt_data["pod_sign"]
+            POD_FIELDS["Customer Order Num"] = process_customer_numbers(delivery_receipt_data["customer_order_num"])
+            POD_FIELDS["Issued Qty"] = bol_data["customer_order_info"]["total_order_quantity"]
+            POD_FIELDS["B/L Number"] = bol_data["bill_of_lading"]["bill_no"]
+            POD_FIELDS["Stamp Exists"] = bol_data["stamp"]["stamp_exist"]
+        
+            if delivery_receipt_data["total_received"] not in ["null", "empty", "0"] and POD_FIELDS["Issued Qty"] not in ["null", "empty", "N/A", "", "-", "0"]:
+                POD_FIELDS["Received Qty"] = int(delivery_receipt_data["total_received"])
+                if int(POD_FIELDS["Issued Qty"]) == POD_FIELDS["Received Qty"]:
+                    (POD_FIELDS["Refused Qty"], POD_FIELDS["Short Qty"], POD_FIELDS["Damage Qty"], POD_FIELDS["Over Qty"]) = 0, 0, 0, 0
+                else:
+                    (POD_FIELDS["Refused Qty"], POD_FIELDS["Short Qty"], POD_FIELDS["Damage Qty"], POD_FIELDS["Over Qty"]) = (
+                        bol_data["stamp"]["refused"],
+                        bol_data["stamp"]["short"],
+                        bol_data["stamp"]["damage"],
+                        bol_data["stamp"]["over"],
+                    )
+            else:
+                # Add fallback logic for 'Received Qty' when it's invalid or missing in the receipt
+                received_qty = str(delivery_receipt_data["total_received"]).lower()
+                issued_qty = str(POD_FIELDS["Issued Qty"]).lower()
+        
+                if received_qty in ["null", "empty", "", "n/a", "0"] and issued_qty not in ["null", "empty", "", "n/a", "0"]:
+                    POD_FIELDS["Received Qty"] = int(POD_FIELDS["Issued Qty"])  # Use Issued Qty
+                    POD_FIELDS["Damage Qty"] = 0
+                    POD_FIELDS["Short Qty"] = 0
+                    POD_FIELDS["Over Qty"] = 0
+                    POD_FIELDS["Refused Qty"] = 0
+                else:
+                    # Fallback to BOL stamp if available
+                    if (bol_data["stamp"]["total_received"] not in ["null", "empty"]
+                        and bol_data["customer_order_info"]["total_order_quantity"] not in ["null", "empty", "N/A", "", "-", "0"]):
+                        if int(bol_data["customer_order_info"]["total_order_quantity"]) == int(bol_data["stamp"]["total_received"]):
+                            POD_FIELDS["Received Qty"] = int(bol_data["stamp"]["total_received"])
+                            POD_FIELDS["Damage Qty"] = 0
+                            POD_FIELDS["Short Qty"] = 0
+                            POD_FIELDS["Over Qty"] = 0
+                            POD_FIELDS["Refused Qty"] = 0
+                        else:
+                            POD_FIELDS["Received Qty"] = int(bol_data["stamp"]["total_received"])
+                            (POD_FIELDS["Refused Qty"], POD_FIELDS["Short Qty"], POD_FIELDS["Damage Qty"], POD_FIELDS["Over Qty"]) = (
+                                bol_data["stamp"]["refused"],
+                                bol_data["stamp"]["short"],
+                                bol_data["stamp"]["damage"],
+                                bol_data["stamp"]["over"],
+                            )
+                    else:
+                        POD_FIELDS["Received Qty"] = "null"
+                        
+            POD_FIELDS["Status"] = "valid"
+            POD_FIELDS_LIST = [POD_FIELDS]
+        elif len(ocr_output_pdf["BOL"]) > 1 and len(ocr_output_pdf["receipt"]) == 1:
+                    POD_FIELDS["Status"] = "failed"
+                    POD_FIELDS_LIST = [POD_FIELDS]
+        else:
+            POD_FIELDS_LIST = []
+            for bol_data in ocr_output_pdf["BOL"]:
+                POD_FIELDS = {
+                    "B/L Number": "null",
+                    "Stamp Exists": "null",
+                    "Seal Intact": "null",
+                    "POD Date": "null",
+                    "Signature Exists": "null",
+                    "Issued Qty": "null",
+                    "Received Qty": "null",
+                    "Damage Qty": "null",
+                    "Short Qty": "null",
+                    "Over Qty": "null",
+                    "Refused Qty": "null",
+                    "Customer Order Num": "null",
+                }
+                
+                # Parse bill_of_lading date to get month, day, year
+                bill_date_str = bol_data["bill_of_lading"].get("date", None)
+                
+                # Convert date format from MM-DD-YYYY to MM/DD/YY
+                if bill_date_str and "-" in bill_date_str:
+                    try:
+                        bill_date = datetime.strptime(bill_date_str, "%m-%d-%Y")
+                        bill_date_str = bill_date.strftime("%m/%d/%y")
+                    except ValueError:
+                        bill_date_str = None
+                
+                processed_bill_date = preprocess_date(bill_date_str) if bill_date_str else "null"
+                extracted_year = None
+                month_bill = None
+                day_bill = None
+            
+                if processed_bill_date not in ["null", "empty", "Error Processing Date"]:
+                    try:
+                        parts = processed_bill_date.split('/')
+                        if len(parts) >= 2:
+                            month_bill = int(parts[0])
+                            day_bill = int(parts[1])
+                            if len(parts) >= 3:
+                                year_str = parts[2]
+                                extracted_year = 2000 + int(year_str) if len(year_str) == 2 else int(year_str)
+                            else:
+                                extracted_year = datetime.now().year
+                    except Exception as e:
+                        print(f"Error parsing bill_of_lading date: {e}")
+            
+                # Process POD date from stamp
+                pod_date = preprocess_date(bol_data["stamp"]["pod_date"])
+                
+                if pod_date in ["null", "empty", "Error Processing Date"] and processed_bill_date in ["null", "empty", "Error Processing Date"]:
+                    POD_FIELDS["POD Date"] = get_yesterday_date()
+                else:
+                    if pod_date not in ["null", "empty", "Error Processing Date"]:
+                        try:
+                            date_parts = pod_date.split('/')
+                            if len(date_parts) >= 2:
+                                pod_month = int(date_parts[0])
+                                pod_day = int(date_parts[1])
+                                pod_year = extracted_year
+                                
+                                # Modified logic for date replacement
+                                if month_bill is not None and day_bill is not None:
+                                    # Check if POD month is greater than bill month
+                                    if pod_month > month_bill:
+                                        # Special case: If POD month is exactly one month greater
+                                        # AND POD day is less than bill day, keep POD date as is
+                                        if pod_month == month_bill + 1 and pod_day < day_bill:
+                                            pass  # Keep original POD date
+                                        else:
+                                            # Otherwise, use bill month and keep POD day
+                                            pod_month = month_bill
+                                    elif pod_month == month_bill and pod_day < day_bill:
+                                        # If same month and POD day less than bill day,
+                                        # use bill day
+                                        pod_day = day_bill
+                                
+                                # Ensure valid date after adjustments
+                                adjusted_month, adjusted_day, adjusted_year = adjust_date(pod_month, pod_day, pod_year)
+                                
+                                # Format POD Date
+                                POD_FIELDS["POD Date"] = f"{adjusted_month:02d}/{adjusted_day:02d}/{adjusted_year % 100:02d}"
+                            else:
+                                if month_bill is not None and day_bill is not None and extracted_year is not None:
+                                    POD_FIELDS["POD Date"] = f"{month_bill:02d}/{day_bill:02d}/{extracted_year % 100:02d}"
+                                else:
+                                    POD_FIELDS["POD Date"] = get_yesterday_date()
+                        except (ValueError, IndexError) as e:
+                            print(f"Error processing POD date: {e}")
+                            if month_bill is not None and day_bill is not None and extracted_year is not None:
+                                POD_FIELDS["POD Date"] = f"{month_bill:02d}/{day_bill:02d}/{extracted_year % 100:02d}"
+                            else:
+                                POD_FIELDS["POD Date"] = get_yesterday_date()
+                    else:
+                        if month_bill is not None and day_bill is not None and extracted_year is not None:
+                            POD_FIELDS["POD Date"] = f"{month_bill:02d}/{day_bill:02d}/{extracted_year % 100:02d}"
+                        else:
+                            POD_FIELDS["POD Date"] = get_yesterday_date()
+        
+                POD_FIELDS["B/L Number"] = bol_data["bill_of_lading"]["bill_no"]
+                POD_FIELDS["Issued Qty"] = bol_data["customer_order_info"]["total_order_quantity"]
+                POD_FIELDS["Stamp Exists"] = bol_data["stamp"]["stamp_exist"]
+                POD_FIELDS["Seal Intact"] = bol_data["stamp"]["seal_intact"]
+                POD_FIELDS["Signature Exists"] = bol_data["stamp"]["pod_sign"]
+
+                if bol_data["stamp"]["total_received"] not in ["null", "empty", "0"]:
+                    if int(bol_data["customer_order_info"]["total_order_quantity"]) == int(bol_data["stamp"]["total_received"]):
+                        (POD_FIELDS["Refused Qty"], POD_FIELDS["Short Qty"], POD_FIELDS["Damage Qty"], POD_FIELDS["Over Qty"]) = 0, 0, 0, 0
+                        POD_FIELDS["Received Qty"] = int(bol_data["stamp"]["total_received"])
+                    else:
+                        (POD_FIELDS["Refused Qty"], POD_FIELDS["Short Qty"], POD_FIELDS["Damage Qty"], POD_FIELDS["Over Qty"]) = (
+                            bol_data["stamp"]["refused"],
+                            bol_data["stamp"]["short"],
+                            bol_data["stamp"]["damage"],
+                            bol_data["stamp"]["over"],
+                        )
+                        POD_FIELDS["Received Qty"] = int(bol_data["stamp"]["total_received"])
+                else:
+                    (POD_FIELDS["Refused Qty"], POD_FIELDS["Short Qty"], POD_FIELDS["Damage Qty"], POD_FIELDS["Over Qty"]) = (
+                        bol_data["stamp"]["refused"],
+                        bol_data["stamp"]["short"],
+                        bol_data["stamp"]["damage"],
+                        bol_data["stamp"]["over"],
+                    )
+                    POD_FIELDS["Received Qty"] = bol_data["stamp"]["total_received"]
+
+                # Updated check with type handling
+                received_qty = str(POD_FIELDS['Received Qty']).lower()
+                issued_qty = str(POD_FIELDS['Issued Qty']).lower()
+                
+                # Check and handle invalid 'Received Qty'
+                if received_qty in ["null", "empty", "", "n/a", "0"] and issued_qty not in ["null", "empty", "", "n/a", "0"]:
+                    POD_FIELDS['Received Qty'] = int(POD_FIELDS['Issued Qty'])  # Convert to integer
+                    POD_FIELDS['Damage Qty'] = 0
+                    POD_FIELDS['Short Qty'] = 0
+                    POD_FIELDS['Over Qty'] = 0
+                    POD_FIELDS['Refused Qty'] = 0
+
+                POD_FIELDS["Status"] = "valid"
+                POD_FIELDS_LIST.append(POD_FIELDS)
+
+        return POD_FIELDS_LIST
+
+    except Exception as e:
+        from traceback import print_exc
+        print(print_exc())
+        raise HTTPException(status_code=500, detail=f"Error during analysis: {str(e)}")
